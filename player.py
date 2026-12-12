@@ -58,6 +58,9 @@ class MusicPlayer:
     RELOAD_COOLDOWN_S = 300.0
     # After YouTube's bot-check, further yt-dlp calls only make the flag worse.
     YOUTUBE_BOT_COOLDOWN_S = 180.0
+    # This many tracks in a row with no usable format pauses resolves like a
+    # bot-check: walking the whole playlist only gets the IP flagged.
+    YOUTUBE_FORMAT_FAILS_BEFORE_PAUSE = 3
     # A URL that already started can be replayed through a bot-check. Signed
     # googlevideo links usually outlive the 15-minute prefetch cache.
     YOUTUBE_HOLD_URL_MAX_AGE_S = 2 * 60 * 60
@@ -151,6 +154,9 @@ class MusicPlayer:
         self._last_reload_at: float = 0.0
         self._resolve_failures_since_reload: int = 0
         self._youtube_blocked_until: float = 0.0
+        # Consecutive "no usable format" answers from yt-dlp. A run of them means
+        # YouTube changed what the client gets, not that one video is broken.
+        self._youtube_format_failures: int = 0
         self._youtube_resume_task: Optional[asyncio.Task] = None
         # Last YouTube URL that actually started, so a bot-check can replay it.
         self._youtube_hold_url: Optional[str] = None
@@ -419,10 +425,9 @@ class MusicPlayer:
                 "--file-caching=3000",
                 "--network-caching=5000",
                 "--http-reconnect",
-                # googlevideo URLs are signed to the IP family that resolved them.
-                # This Pi's IPv6 prefix is currently bot-flagged by YouTube while
-                # IPv4 is not; pinning VLC to IPv4 keeps playback on that family.
-                "--ipv4",
+                # No "--ipv4" here: VLC 3 removed that option and only printed
+                # "option --ipv4 no longer exists" for it. yt-dlp still resolves
+                # over IPv4 (--force-ipv4 below).
             ]
         )
         if platform.system() == "Windows":
@@ -2859,20 +2864,21 @@ class MusicPlayer:
             # you're not a bot". Measured: --force-ipv4 returns a playable URL,
             # --force-ipv6 does not.
             "--force-ipv4",
-            # Without a JS runtime yt-dlp falls back to ANDROID_VR. Those googlevideo
-            # URLs 403 unless the client sends a *small bounded* Range header (open
-            # Range, a Range past the first megabyte, and a request with no Range
-            # all return 403). VLC's HTTP module does none of that, so every track
-            # went Ended within a second. The android client still returns a
-            # progressive m4a that VLC can GET in one request (measured 200 + Playing).
-            "--extractor-args",
-            "youtube:player_client=android",
             # Prefer AAC/m4a (140) over webm/opus (251): VLC on Pi often stutters on opus DASH.
             "-f",
             "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
             "-g",
             youtube_url,
         ]
+        # Client choice. Dec 2026: YouTube made the android client SABR-only, so it
+        # returns no stream URLs at all ("Requested format is not available"); on
+        # music-agent-02 yt-dlp's default client set returned 140/m4a over https.
+        # Avoid android_vr: its googlevideo URLs 403 unless the client sends a small
+        # bounded Range header, which VLC's HTTP module does not. Override with
+        # YTDLP_PLAYER_CLIENT (e.g. "default" or "tv,web_safari") without a deploy.
+        player_client = os.environ.get("YTDLP_PLAYER_CLIENT", "").strip()
+        if player_client:
+            cmd[-2:-2] = ["--extractor-args", f"youtube:player_client={player_client}"]
         cookies = Path.home() / ".soundops_agent" / "youtube.cookies.txt"
         if cookies.is_file() and cookies.stat().st_size > 0:
             cmd.extend(["--cookies", str(cookies)])
@@ -2905,11 +2911,25 @@ class MusicPlayer:
                     self.YOUTUBE_BOT_COOLDOWN_S,
                 )
                 raise YoutubeResolveBlocked()
+            if self._is_youtube_format_error(err):
+                self._youtube_format_failures += 1
+                if self._youtube_format_failures >= self.YOUTUBE_FORMAT_FAILS_BEFORE_PAUSE:
+                    self._youtube_format_failures = 0
+                    self._youtube_blocked_until = time.monotonic() + self.YOUTUBE_BOT_COOLDOWN_S
+                    logger.error(
+                        "YouTube returned no usable format for %s tracks in a row — the "
+                        "player client is likely broken (try YTDLP_PLAYER_CLIENT); "
+                        "pausing new resolves for %.0fs",
+                        self.YOUTUBE_FORMAT_FAILS_BEFORE_PAUSE,
+                        self.YOUTUBE_BOT_COOLDOWN_S,
+                    )
+                    raise YoutubeResolveBlocked()
             return None
         lines = (stdout or b"").decode(errors="replace").strip().splitlines()
         for line in lines:
             url = line.strip()
             if url.startswith("http://") or url.startswith("https://"):
+                self._youtube_format_failures = 0
                 return url
         return None
 
@@ -2920,6 +2940,11 @@ class MusicPlayer:
     def _is_youtube_bot_error(err: str) -> bool:
         lowered = err.lower()
         return "not a bot" in lowered or "sign in to confirm" in lowered
+
+    @staticmethod
+    def _is_youtube_format_error(err: str) -> bool:
+        lowered = err.lower()
+        return "requested format is not available" in lowered or "only images are available" in lowered
 
     def _schedule_youtube_resume(self) -> None:
         if self._youtube_resume_task and not self._youtube_resume_task.done():
