@@ -2892,7 +2892,7 @@ class MusicPlayer:
         if player_client:
             cmd[-2:-2] = ["--extractor-args", f"youtube:player_client={player_client}"]
         cookies = self.YOUTUBE_COOKIES_FILE
-        using_cookies = cookies.is_file() and cookies.stat().st_size > 0
+        using_cookies = self._cookies_file_usable(cookies)
         if using_cookies:
             cmd.extend(["--cookies", str(cookies)])
         if not self._youtube_cookies_announced:
@@ -2900,7 +2900,7 @@ class MusicPlayer:
             if using_cookies:
                 logger.info("YouTube cookies: using %s", cookies)
             else:
-                logger.info("YouTube cookies: none (%s not found) — resolving anonymously", cookies)
+                logger.info("YouTube cookies: none (no valid %s) — resolving anonymously", cookies)
 
         env = os.environ.copy()
         deno_bin = str(Path.home() / ".deno" / "bin")
@@ -2962,6 +2962,22 @@ class MusicPlayer:
     def _is_youtube_bot_error(err: str) -> bool:
         lowered = err.lower()
         return "not a bot" in lowered or "sign in to confirm" in lowered
+
+    def _cookies_file_usable(self, path: Path) -> bool:
+        """yt-dlp fails EVERY resolve on a malformed cookies file (e.g. a pasted
+        "GPS=1; YSC=..." header), so only a Netscape cookies.txt is passed on."""
+        try:
+            if not path.is_file() or path.stat().st_size == 0:
+                return False
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                first = f.readline().strip()
+        except OSError:
+            return False
+        if first.startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
+            return True
+        if not self._youtube_cookies_announced:
+            logger.error("YouTube cookies file %s is not a Netscape cookies.txt — ignored", path)
+        return False
 
     @staticmethod
     def _is_youtube_cookie_expired(err: str) -> bool:
