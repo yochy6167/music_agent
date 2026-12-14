@@ -41,12 +41,16 @@ else
 fi
 [[ ${#HOSTS[@]} -gt 0 ]] || { echo "ERROR: no hosts given"; exit 1; }
 
+# accept-new: a Pi this computer never saw is trusted on first contact (as answering
+# "yes" would), but a CHANGED host key still fails. BatchMode cannot ask the question.
+SSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+
 ok=0; failed=()
 for host in "${HOSTS[@]}"; do
   echo "==> $host"
-  if ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" 'mkdir -p ~/.soundops_agent && chmod 700 ~/.soundops_agent' \
-    && scp -q -o ConnectTimeout=10 -o BatchMode=yes "$COOKIES" "$host:.soundops_agent/youtube.cookies.txt" \
-    && ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" 'chmod 600 ~/.soundops_agent/youtube.cookies.txt'; then
+  if ssh "${SSH_OPTS[@]}" "$host" 'mkdir -p ~/.soundops_agent && chmod 700 ~/.soundops_agent' \
+    && scp -q "${SSH_OPTS[@]}" "$COOKIES" "$host:.soundops_agent/youtube.cookies.txt" \
+    && ssh "${SSH_OPTS[@]}" "$host" 'chmod 600 ~/.soundops_agent/youtube.cookies.txt'; then
     echo "    cookies installed"
     ok=$((ok + 1))
   else
