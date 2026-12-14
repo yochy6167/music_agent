@@ -61,6 +61,9 @@ class MusicPlayer:
     # This many tracks in a row with no usable format pauses resolves like a
     # bot-check: walking the whole playlist only gets the IP flagged.
     YOUTUBE_FORMAT_FAILS_BEFORE_PAUSE = 3
+    # Repeat the "cookies expired" warning at most this often.
+    YOUTUBE_COOKIE_WARN_EVERY_S = 60 * 60
+    YOUTUBE_COOKIES_FILE = Path.home() / ".soundops_agent" / "youtube.cookies.txt"
     # A URL that already started can be replayed through a bot-check. Signed
     # googlevideo links usually outlive the 15-minute prefetch cache.
     YOUTUBE_HOLD_URL_MAX_AGE_S = 2 * 60 * 60
@@ -157,6 +160,10 @@ class MusicPlayer:
         # Consecutive "no usable format" answers from yt-dlp. A run of them means
         # YouTube changed what the client gets, not that one video is broken.
         self._youtube_format_failures: int = 0
+        # Cookie-health reporting: whether the cookies file was announced, and
+        # when an "expired cookies" warning was last logged (rate-limited).
+        self._youtube_cookies_announced: bool = False
+        self._youtube_cookies_warned_at: float = 0.0
         self._youtube_resume_task: Optional[asyncio.Task] = None
         # Last YouTube URL that actually started, so a bot-check can replay it.
         self._youtube_hold_url: Optional[str] = None
@@ -2860,7 +2867,8 @@ class MusicPlayer:
             "-m",
             "yt_dlp",
             "--quiet",
-            "--no-warnings",
+            # Warnings are kept (stderr only; stdout still carries just the URL):
+            # yt-dlp reports expired account cookies only as a warning.
             "--no-playlist",
             "--skip-download",
             # This Pi has working IPv4 and a YouTube-flagged IPv6 prefix. yt-dlp
@@ -2883,9 +2891,16 @@ class MusicPlayer:
         player_client = os.environ.get("YTDLP_PLAYER_CLIENT", "").strip()
         if player_client:
             cmd[-2:-2] = ["--extractor-args", f"youtube:player_client={player_client}"]
-        cookies = Path.home() / ".soundops_agent" / "youtube.cookies.txt"
-        if cookies.is_file() and cookies.stat().st_size > 0:
+        cookies = self.YOUTUBE_COOKIES_FILE
+        using_cookies = cookies.is_file() and cookies.stat().st_size > 0
+        if using_cookies:
             cmd.extend(["--cookies", str(cookies)])
+        if not self._youtube_cookies_announced:
+            self._youtube_cookies_announced = True
+            if using_cookies:
+                logger.info("YouTube cookies: using %s", cookies)
+            else:
+                logger.info("YouTube cookies: none (%s not found) — resolving anonymously", cookies)
 
         env = os.environ.copy()
         deno_bin = str(Path.home() / ".deno" / "bin")
@@ -2905,9 +2920,12 @@ class MusicPlayer:
         except BaseException:
             _kill_process_tree(proc)
             raise
+        err = (stderr or b"").decode(errors="replace").strip()
+        if using_cookies and self._is_youtube_cookie_expired(err):
+            self._warn_youtube_cookies_expired()
         if proc.returncode != 0:
-            err = (stderr or b"").decode(errors="replace").strip()
-            logger.error("yt-dlp exited %s: %s", proc.returncode, err[:500])
+            error_lines = [ln for ln in err.splitlines() if ln.startswith("ERROR")]
+            logger.error("yt-dlp exited %s: %s", proc.returncode, ("\n".join(error_lines) or err)[:500])
             if self._is_youtube_bot_error(err):
                 self._youtube_blocked_until = time.monotonic() + self.YOUTUBE_BOT_COOLDOWN_S
                 logger.error(
@@ -2944,6 +2962,22 @@ class MusicPlayer:
     def _is_youtube_bot_error(err: str) -> bool:
         lowered = err.lower()
         return "not a bot" in lowered or "sign in to confirm" in lowered
+
+    @staticmethod
+    def _is_youtube_cookie_expired(err: str) -> bool:
+        lowered = err.lower()
+        return "cookies are no longer valid" in lowered or "likely been rotated" in lowered
+
+    def _warn_youtube_cookies_expired(self) -> None:
+        now = time.monotonic()
+        if self._youtube_cookies_warned_at and now - self._youtube_cookies_warned_at < self.YOUTUBE_COOKIE_WARN_EVERY_S:
+            return
+        self._youtube_cookies_warned_at = now
+        logger.error(
+            "YouTube cookies EXPIRED — yt-dlp is resolving anonymously. Re-export cookies "
+            "from the dedicated account into %s",
+            self.YOUTUBE_COOKIES_FILE,
+        )
 
     @staticmethod
     def _is_youtube_format_error(err: str) -> bool:
