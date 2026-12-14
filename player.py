@@ -774,7 +774,11 @@ class MusicPlayer:
             # The switch never got as far as a track of the new playlist (a newer
             # command took over, or this one timed out): the old track is still
             # what VLC holds, so keep reporting the playlist it belongs to.
-            if switching and str(self.current_playlist_id) == str(playlist_id) and not any(
+            # Only when there *was* an old list: reverting a cold start (nothing
+            # loaded before) to an empty playlist left the bot-check resume task
+            # with nothing to start, so the branch stayed silent for hours until
+            # someone restarted the agent (music-agent-02, 14 Dec 2026).
+            if switching and previous_state[1] and str(self.current_playlist_id) == str(playlist_id) and not any(
                 str(t.get("id")) == str(self.current_track_id) for t in self.current_playlist
             ):
                 (
@@ -3054,6 +3058,10 @@ class MusicPlayer:
                     remaining = self._youtube_blocked_until - time.monotonic()
                     await asyncio.sleep(min(30.0, max(1.0, remaining)))
                 if not self.current_playlist or not self._expect_playing or self._ad_playing:
+                    if self._expect_playing and not self.current_playlist:
+                        logger.warning(
+                            "YouTube cooldown ended but no playlist is loaded — nothing to resume"
+                        )
                     return
                 playing = self._vlc_reports_playing()
                 if playing:
