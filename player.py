@@ -42,6 +42,16 @@ except Exception:  # pragma: no cover - runtime dependency
     vlc = None
 
 
+def ducked_volume(current: int, duck_percent: int) -> int:
+    """Music volume while an ad plays: duck_percent % of the current volume.
+
+    The setting used to be applied as an absolute VLC volume, so a branch that
+    plays at 25-30 was "ducked" to 25 — no change — and the ad, which plays at
+    the music's volume, was buried under the song.
+    """
+    return max(1, min(int(current), round(int(current) * int(duck_percent) / 100)))
+
+
 class MusicPlayer:
     CACHE_EXT = ".mp3"
     # A track whose position has not moved for this long is treated as dead and restarted.
@@ -2560,7 +2570,7 @@ class MusicPlayer:
         duck_percent = max(5, min(duck_percent, 80))
         current = self._intended_music_volume()
         self._ad_pre_music_volume = current
-        await self._fade_player_volume(self.player, current, duck_percent, 0.35)
+        await self._fade_player_volume(self.player, current, ducked_volume(current, duck_percent), 0.35)
 
     async def _restore_music_after_ad(
         self,
