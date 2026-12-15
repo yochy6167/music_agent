@@ -516,6 +516,9 @@ class Agent:
         self._last_health: Optional[Dict[str, Any]] = None
         self._selfcheck_ok: Optional[bool] = None
         self._update_command: Optional[dict] = None
+        # update_software with params.when == "after_track": held until the song ends
+        self._deferred_update: Optional[dict] = None
+        self._deferred_update_task: Optional[asyncio.Task] = None
         self._update_error: Optional[str] = None
         self._command_worker_task: Optional[asyncio.Task] = None
         self._control_worker_task: Optional[asyncio.Task] = None
@@ -1119,6 +1122,8 @@ class Agent:
         try:
             # Dashboard sends action=update_software (admin API)
             if action_normalized == "UPDATE_SOFTWARE":
+                if self._defer_update_to_track_end(command):
+                    return
                 await self._handle_update_software(command)
                 return
             if command_type == "playback_control":
@@ -1419,6 +1424,81 @@ class Agent:
                 return stash, _out, stash_err
             code, out, err = await self._run_exec(["git", "checkout", "--detach", target])
         return code, out, err
+
+    # ------------------------------------------------ update at the end of the song
+
+    UPDATE_AFTER_TRACK_DEFAULT_WAIT_MIN = 60
+    UPDATE_AFTER_TRACK_MAX_WAIT_MIN = 180
+    UPDATE_AFTER_TRACK_POLL_S = 5.0
+
+    def _music_is_playing(self) -> bool:
+        player = self.player
+        if not getattr(player, "_expect_playing", False):
+            return False
+        return bool(getattr(player, "_ad_playing", False)) or player._vlc_reports_playing()
+
+    def _defer_update_to_track_end(self, command: dict) -> bool:
+        """Hold an "after the song" update until the current song ends. False: update now."""
+        params = command.get("params") or {}
+        if params.get("when") != "after_track":
+            return False
+        if not self._music_is_playing():
+            logger.info("Update after the song: nothing is playing — updating now")
+            return False
+        try:
+            wait_min = int(params.get("max_wait_min") or self.UPDATE_AFTER_TRACK_DEFAULT_WAIT_MIN)
+        except (TypeError, ValueError):
+            wait_min = self.UPDATE_AFTER_TRACK_DEFAULT_WAIT_MIN
+        wait_min = max(1, min(wait_min, self.UPDATE_AFTER_TRACK_MAX_WAIT_MIN))
+
+        previous = self._deferred_update
+        self._release_deferred_update()
+        if previous is not None:
+            asyncio.create_task(self.ops.update_failed(previous, "superseded", "הוחלף בפקודת עדכון חדשה"))
+
+        self._deferred_update = command
+        self.player.on_before_advance = self._run_deferred_update_at_track_end
+        self._deferred_update_task = asyncio.create_task(self._watch_deferred_update(command, wait_min * 60))
+        logger.info("Update after the song: waiting for the current song to end (up to %s min)", wait_min)
+        asyncio.create_task(
+            self.ops.update_progress(command, "waiting_track_end", f"ממתין לסוף השיר הנוכחי (עד {wait_min} דקות)")
+        )
+        return True
+
+    def _release_deferred_update(self) -> None:
+        self._deferred_update = None
+        self.player.on_before_advance = None
+        task, self._deferred_update_task = self._deferred_update_task, None
+        if task and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+
+    async def _run_deferred_update_at_track_end(self) -> bool:
+        """Player hook: the song ended. True keeps the next song from starting."""
+        command = self._deferred_update
+        if command is None:
+            return False
+        self._release_deferred_update()
+        logger.info("Song ended — running the update that waited for it")
+        asyncio.create_task(self._handle_update_software(command))
+        return True
+
+    async def _watch_deferred_update(self, command: dict, max_wait_s: float) -> None:
+        """Update anyway once the music stops for another reason, or the wait runs out."""
+        deadline = time.monotonic() + max_wait_s
+        reason = ""
+        while self._deferred_update is command:
+            if time.monotonic() >= deadline:
+                reason = "the wait ran out"
+                break
+            if not self._music_is_playing():
+                reason = "the music stopped"
+                break
+            await asyncio.sleep(self.UPDATE_AFTER_TRACK_POLL_S)
+        if self._deferred_update is not command:
+            return  # the song ended and the hook took it
+        self._release_deferred_update()
+        logger.info("Update after the song: %s — updating now", reason)
+        await self._handle_update_software(command)
 
     async def _handle_update_software(self, command: dict) -> None:
         """The update, reported to the dashboard as command_result when it has a command_id."""

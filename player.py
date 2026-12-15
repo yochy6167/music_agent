@@ -102,6 +102,8 @@ class MusicPlayer:
         self._original_playlist: list = []
         self.current_track: Optional[Dict[str, Any]] = None
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Called when a song ends, before the next starts; True holds the next song
+        self.on_before_advance: Optional[Callable[[], Awaitable[bool]]] = None
         self.on_track_ended: Optional[
             Callable[[int, Optional[int], float], Union[Awaitable[None], None]]
         ] = None
@@ -2345,6 +2347,15 @@ class MusicPlayer:
         if epoch != self._intent or not self._expect_playing:
             logger.info("Track ended after a newer command — not advancing")
             return
+
+        # Something (an update set to run "after the song") wants the gap between songs
+        if self.on_before_advance:
+            try:
+                if await self.on_before_advance():
+                    logger.info("Track ended — next song held for a pending update")
+                    return
+            except Exception as exc:
+                logger.warning("on_before_advance callback failed: %s", exc)
 
         if loop == "repeat_one":
             logger.info("Repeat mode: repeat_one - replaying current track")
