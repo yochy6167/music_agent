@@ -13,6 +13,7 @@ server's playback-authorization, as on every start.
 
 import asyncio
 import logging
+import os
 import re
 import time
 from collections import deque
@@ -45,7 +46,12 @@ ACTIONS = (
     "bt_scan", "bt_pair_connect", "bt_forget", "set_output", "set_volume", "test_tone",
     "restart_player", "reboot", "wifi_scan", "wifi_connect", "wifi_forget",
     "collect_logs", "diagnose", "identify", "audio_meter", "tailscale_join",
+    "set_youtube_cookies",
 )
+
+YOUTUBE_COOKIES_MAX_BYTES = 200_000
+_NETSCAPE_HEADERS = ("# Netscape HTTP Cookie File", "# HTTP Cookie File")
+_SIGNED_IN_COOKIES = ("LOGIN_INFO", "SAPISID", "__Secure-3PSID")
 
 
 class OpError(Exception):
@@ -78,6 +84,37 @@ def _ssid(value: Any) -> str:
     if not ssid or len(ssid.encode("utf-8")) > 32:
         raise OpError("invalid_params", "שם רשת (SSID) באורך 1–32 בתים")
     return ssid
+
+
+def _youtube_cookies(value: Any) -> str:
+    """Same checks as the server: yt-dlp fails every resolve on a malformed file."""
+    text = str(value or "").replace("\r\n", "\n").lstrip("\ufeff").strip() + "\n"
+    if len(text.encode("utf-8")) > YOUTUBE_COOKIES_MAX_BYTES:
+        raise OpError("invalid_params", "קובץ העוגיות גדול מדי")
+    if not text.startswith(_NETSCAPE_HEADERS):
+        raise OpError("invalid_params", "הקובץ לא בפורמט cookies.txt")
+    if "youtube.com" not in text or not any(f"\t{name}\t" in text for name in _SIGNED_IN_COOKIES):
+        raise OpError("invalid_params", "אין בקובץ עוגיות של חשבון יוטיוב מחובר")
+    return text
+
+
+def write_youtube_cookies(text: str, path: Path) -> int:
+    """Owner-only file, swapped in at once so a resolve never reads half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    data = text.encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    return len(data)
 
 
 def validate(action: str, params: Optional[dict]) -> Dict[str, Any]:
@@ -117,6 +154,8 @@ def validate(action: str, params: Optional[dict]) -> Dict[str, Any]:
         if not key or not hostname:
             raise OpError("invalid_params", "מפתח או שם Tailscale לא תקינים")
         return {"auth_key": key, "hostname": hostname}
+    if action == "set_youtube_cookies":
+        return {"cookies": _youtube_cookies(params.get("cookies"))}
     if action in ACTIONS:
         return {}
     raise OpError("unknown_action", f"פעולה לא מוכרת: {action}")
@@ -320,6 +359,13 @@ class DeviceOps:
             return await net_ops.forget(params["ssid"])
         if action == "collect_logs":
             return await health.collect_logs(params["units"], params["lines"])
+        if action == "set_youtube_cookies":
+            player = self.agent.player
+            size = write_youtube_cookies(params["cookies"], player.YOUTUBE_COOKIES_FILE)
+            # The next resolve logs "YouTube cookies: using ..." again
+            player._youtube_cookies_announced = False
+            logger.info("YouTube cookies replaced from the dashboard (%d bytes)", size)
+            return {"bytes": size}
         if action == "diagnose":
             checks = await health.selfcheck()
             self.agent.set_selfcheck(checks)
