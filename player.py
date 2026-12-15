@@ -162,6 +162,10 @@ class MusicPlayer:
         # Consecutive "no usable format" answers from yt-dlp. A run of them means
         # YouTube changed what the client gets, not that one video is broken.
         self._youtube_format_failures: int = 0
+        # One yt-dlp call per video at a time: the prefetch and the cooldown-resume
+        # task used to resolve the same song in parallel (two calls at the same
+        # second, both bot-checked; seen on soundops-a9a181, 15 Dec).
+        self._youtube_inflight: Dict[str, "asyncio.Future[Optional[str]]"] = {}
         # Cookie-health reporting: whether the cookies file was announced, and
         # when an "expired cookies" warning was last logged (rate-limited).
         self._youtube_cookies_announced: bool = False
@@ -2852,6 +2856,19 @@ class MusicPlayer:
         # Run extraction in a separate *process* via the yt-dlp CLI instead.
         if self._youtube_bot_blocked():
             raise YoutubeResolveBlocked()
+        inflight = self._youtube_inflight.get(youtube_url)
+        if inflight is not None and not inflight.done():
+            logger.info("Already resolving %s — sharing that call", youtube_url)
+            return await asyncio.shield(inflight)
+        task = asyncio.ensure_future(self._resolve_youtube_once(youtube_url))
+        self._youtube_inflight[youtube_url] = task
+        task.add_done_callback(
+            lambda t, url=youtube_url: self._youtube_inflight.pop(url) if self._youtube_inflight.get(url) is t else None
+        )
+        # shield: a caller that gets cancelled must not kill the call the other waits on
+        return await asyncio.shield(task)
+
+    async def _resolve_youtube_once(self, youtube_url: str) -> Optional[str]:
         logger.info("Resolving YouTube URL via subprocess: %s", youtube_url)
         try:
             return await asyncio.wait_for(
