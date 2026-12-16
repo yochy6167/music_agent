@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import re
 import platform
 import random
 import time
@@ -52,6 +53,13 @@ def ducked_volume(current: int, duck_percent: int) -> int:
     return max(1, min(int(current), round(int(current) * int(duck_percent) / 100)))
 
 
+# A song uploaded to our server (Playlist "local" file / ad audio)
+_SERVER_AUDIO_RE = re.compile(r"/api/v1/audio/(\d+)/stream")
+# Long sets are 100-300MB; this is the wait between two pieces, not the whole download
+SERVER_AUDIO_READ_TIMEOUT_S = 60.0
+SONG_CACHE_MAX_MB = int(os.environ.get("SONG_CACHE_MAX_MB", "3000") or 3000)
+
+
 class MusicPlayer:
     CACHE_EXT = ".mp3"
     # A track whose position has not moved for this long is treated as dead and restarted.
@@ -99,6 +107,8 @@ class MusicPlayer:
         self.device_token = device_token
         self.cache_dir = Path.home() / ".soundops_agent" / "audio_cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # Songs from our server being downloaded (one download per song)
+        self._server_audio_downloads: Dict[str, asyncio.Future] = {}
         self.instance = None
         self.ad_instance = None
         self.player = None
@@ -2470,7 +2480,7 @@ class MusicPlayer:
                         return True
                 raise httpx.HTTPError("too many redirects")
         except Exception as exc:
-            logger.error("Ad cache download failed for %s: %s", cache_key, exc)
+            logger.error("Cache download failed for %s: %s", cache_key, exc)
             try:
                 part.unlink()
             except OSError:
@@ -2826,6 +2836,57 @@ class MusicPlayer:
         self._ad_pre_music_volume = None
         self._ad_saved_position_ms = None
 
+    async def _server_audio_file(self, url: str) -> Optional[str]:
+        """A song uploaded to our server, as a file in the cache (downloaded once).
+
+        The stream endpoint needs X-Device-Token, which VLC cannot send, so the
+        file is fetched with the token first. It stays cached, so a 2-hour set
+        is downloaded once and later plays even when the line is slow or down.
+        """
+        match = _SERVER_AUDIO_RE.search(url)
+        key = match.group(1) if match else str(abs(hash(url)))
+        path = self.cache_dir / f"track_{key}{self.CACHE_EXT}"
+        if self._cache_is_complete(path):
+            try:
+                os.utime(path)  # recently used: kept by the cleanup
+            except OSError:
+                pass
+            return str(path)
+        task = self._server_audio_downloads.get(key)
+        if task is None or task.done():
+            logger.info("Downloading song %s from the server into the cache", key)
+            task = asyncio.ensure_future(
+                self._download_to_cache(key, url, path, timeout=SERVER_AUDIO_READ_TIMEOUT_S)
+            )
+            self._server_audio_downloads[key] = task
+        ok = await asyncio.shield(task)
+        if not ok:
+            logger.error("Could not download song %s from the server", key)
+            return None
+        size_mb = path.stat().st_size / (1024 * 1024) if path.exists() else 0
+        logger.info("Song %s cached (%.1f MB)", key, size_mb)
+        await asyncio.to_thread(self._trim_song_cache, path)
+        return str(path)
+
+    def _trim_song_cache(self, keep: Path) -> None:
+        """Oldest-used cached songs go when the cache passes its size limit."""
+        limit = SONG_CACHE_MAX_MB * 1024 * 1024
+        try:
+            files = [p for p in self.cache_dir.glob(f"track_*{self.CACHE_EXT}") if p.is_file()]
+            total = sum(p.stat().st_size for p in files)
+            for old in sorted(files, key=lambda p: p.stat().st_mtime):
+                if total <= limit:
+                    break
+                if old == keep:
+                    continue
+                size = old.stat().st_size
+                old.unlink(missing_ok=True)
+                Path(str(old) + ".complete").unlink(missing_ok=True)
+                total -= size
+                logger.info("Song cache full: removed %s", old.name)
+        except OSError as exc:
+            logger.warning("Song cache cleanup failed: %s", exc)
+
     async def _get_media_url(self, track: Dict[str, Any], *, use_cache: bool = True) -> Optional[str]:
         if use_cache:
             cached = self._get_cached_url(track)
@@ -2843,7 +2904,11 @@ class MusicPlayer:
                 if path.exists():
                     return str(path.resolve())
             if source_url and not str(source_url).startswith("blob:"):
-                return self._absolutize_url(str(source_url))
+                url = self._absolutize_url(str(source_url))
+                if self._is_own_api_url(url):
+                    # Our server wants the device token, which VLC cannot send
+                    return await self._server_audio_file(url)
+                return url
             return None
 
         if source == "youtube":
