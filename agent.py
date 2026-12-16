@@ -33,6 +33,16 @@ _ALLOWED_ORIGIN = re.compile(
     r"^(?:https://(?:[^@/]+@)?github\.com/|git@github\.com:)yochy6167/music_agent(?:\.git)?$",
     re.IGNORECASE,
 )
+# user:token@ in a URL (a clone made with a GitHub token): never in logs
+_URL_CREDENTIALS = re.compile(r"(?i)\b(https?://)[^/@\s]+@")
+_GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+
+
+def redact_secrets(text: str) -> str:
+    text = _URL_CREDENTIALS.sub(r"\1***@", text or "")
+    return _GITHUB_TOKEN.sub("***", text)
+
+
 _PINNED_GIT_REF = re.compile(
     r"^(?:[0-9a-f]{40}|v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.]+)?|refs/tags/[A-Za-z0-9._/-]+)$"
 )
@@ -119,12 +129,17 @@ class ServerClient:
                 try:
                     detail = response.json()
                 except ValueError:
-                    detail = response.text
+                    detail = " ".join(response.text.split())[:200]
+            status = response.status_code if response is not None else None
+            if status in (502, 503, 504):
+                # The server is restarting (a deploy): the next heartbeat goes through
+                logger.warning("Heartbeat: server unavailable (HTTP %s), will retry", status)
+                return None
             logger.error(
                 "Heartbeat error: %s | response=%s | payload=%s",
                 exc,
-                detail,
-                data,
+                str(detail)[:500],
+                str(data)[:500],
             )
             return None
         except httpx.HTTPError as exc:
@@ -1383,7 +1398,7 @@ class Agent:
         raw = command.get("git_ref") or os.environ.get("MUSIC_AGENT_GIT_REF") or ""
         return str(raw).strip()
 
-    async def _run_exec(self, argv: List[str]) -> tuple:
+    async def _run_exec(self, argv: List[str], log_stdout: bool = True) -> tuple:
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(_REPO_ROOT),
@@ -1393,13 +1408,16 @@ class Agent:
         stdout, stderr = await process.communicate()
         out_text = stdout.decode(errors="replace")
         err_text = stderr.decode(errors="replace")
-        for line in out_text.splitlines():
+        code = process.returncode or 0
+        for line in out_text.splitlines() if log_stdout else ():
             if line.strip():
-                logger.info(line.rstrip())
+                logger.info(redact_secrets(line.rstrip()))
+        # git and pip write progress and notices to stderr: an error only when the command failed
+        log_err = logger.error if code else logger.info
         for line in err_text.splitlines():
             if line.strip():
-                logger.error(line.rstrip())
-        return process.returncode or 0, out_text, err_text
+                log_err(redact_secrets(line.rstrip()))
+        return code, out_text, redact_secrets(err_text)
 
     async def _git_checkout(self, target: str) -> tuple:
         """git checkout --detach, past local changes left on the player.
@@ -1522,10 +1540,10 @@ class Agent:
         logger.info("Starting remote update via Git...")
         await self._send_update_notice("Starting remote update via Git...")
 
-        code, origin, _err = await self._run_exec(["git", "remote", "get-url", "origin"])
+        code, origin, _err = await self._run_exec(["git", "remote", "get-url", "origin"], log_stdout=False)
         origin = origin.strip()
         if code != 0 or not _ALLOWED_ORIGIN.fullmatch(origin):
-            logger.error("Refusing update: origin %r is not the music_agent repository", origin)
+            logger.error("Refusing update: origin %r is not the music_agent repository", redact_secrets(origin))
             await self._update_failed("Remote update refused: unexpected git origin.")
             await self._send_ws_log("Git origin is not the expected repository. Update aborted.")
             return
