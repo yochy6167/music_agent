@@ -68,6 +68,10 @@ class MusicPlayer:
     FROZEN_GRACE_S = 15.0
     # Restarts of the same track before giving up on it and advancing.
     FROZEN_MAX_RESTARTS = 2
+    # Waits between reconnects of a dropped radio broadcast (the last one repeats)
+    LIVE_RETRY_DELAYS_S = (5.0, 15.0, 30.0, 60.0, 120.0)
+    # Playing this long counts as a good connection again (back to the short wait)
+    LIVE_HEALTHY_AFTER_S = 60.0
     RESOLVE_BACKOFF_BASE_S = 120.0
     RESOLVE_BACKOFF_MAX_S = 3600.0
     # Consecutive unresolvable tracks that suggest the playlist itself is stale.
@@ -191,6 +195,9 @@ class MusicPlayer:
         self._youtube_cookies_announced: bool = False
         self._youtube_cookies_warned_at: float = 0.0
         self._youtube_resume_task: Optional[asyncio.Task] = None
+        # Internet radio: a dropped broadcast is reconnected, never skipped or given up
+        self._live_reconnect_task: Optional[asyncio.Task] = None
+        self._live_retries = 0
         # Last YouTube URL that actually started, so a bot-check can replay it.
         self._youtube_hold_url: Optional[str] = None
         self._youtube_hold_track_id: Optional[Any] = None
@@ -1206,6 +1213,9 @@ class MusicPlayer:
         if not self.current_playlist or not self.player:
             return
         epoch = self._intent
+        if _skip_depth >= min(len(self.current_playlist), 12) and self._only_live_streams():
+            self._schedule_live_reconnect(epoch, "is not answering")
+            return
         if _skip_depth >= min(len(self.current_playlist), 12):
             logger.error(
                 "Too many unplayable tracks in a row (%s); stopping auto-advance",
@@ -1384,6 +1394,14 @@ class MusicPlayer:
                 vlc_state = self.player.get_state() if self.player else None
             except Exception:
                 vlc_state = None
+            if str(track.get("source") or "").lower() == "stream" and self._only_live_streams():
+                # Radio only: the station is down or refusing for now; skipping to
+                # "the next song" would just give up. Try again shortly.
+                logger.error(
+                    "Radio stream %s did not start (vlc state=%s)", track.get("id"), vlc_state
+                )
+                self._schedule_live_reconnect(epoch, "is not answering")
+                return
             logger.error(
                 "Track %s failed to start even with a fresh URL (vlc state=%s) — skipping",
                 track.get("id"),
@@ -2220,6 +2238,11 @@ class MusicPlayer:
             self._stall_since = None
             self._schedule_youtube_resume()
             return False
+        if state in stalled_states and self._is_live_stream():
+            self._stall_since = None
+            if not (self._live_reconnect_task and not self._live_reconnect_task.done()):
+                self._schedule_live_reconnect(epoch, f"ended ({getattr(state, 'name', state)})")
+            return True
         if state in stalled_states:
             now = time.time()
             if self._stall_since is None:
@@ -2238,6 +2261,64 @@ class MusicPlayer:
 
         self._stall_since = None
         return await self._recover_if_position_frozen(state, epoch)
+
+    # ---------------------------------------------------------------- internet radio
+
+    def _current_track(self) -> Optional[Dict[str, Any]]:
+        if self.current_playlist and 0 <= self.current_index < len(self.current_playlist):
+            return self.current_playlist[self.current_index]
+        return None
+
+    def _is_live_stream(self, track: Optional[Dict[str, Any]] = None) -> bool:
+        """A live broadcast: a "stream" item that has no length. A stream link to an
+        ordinary file has a length and ends normally."""
+        track = track if track is not None else self._current_track()
+        if not track or str(track.get("source") or "").lower() != "stream":
+            return False
+        try:
+            length = int(self.player.get_length()) if self.player else -1
+        except Exception:
+            length = -1
+        return length <= 0
+
+    def _only_live_streams(self) -> bool:
+        return bool(self.current_playlist) and all(
+            str(t.get("source") or "").lower() == "stream" for t in self.current_playlist
+        )
+
+    def _schedule_live_reconnect(self, epoch: Optional[int], reason: str) -> None:
+        """Reconnect the broadcast after a short wait that grows (5s ... 2min) — for as
+        long as the branch should be playing. Radio stations drop listeners now and
+        then; giving up left a branch silent for hours (soundops-a9a181, 20 Dec)."""
+        if self._live_reconnect_task and not self._live_reconnect_task.done():
+            return
+        delays = self.LIVE_RETRY_DELAYS_S
+        delay = delays[min(self._live_retries, len(delays) - 1)]
+        self._live_retries += 1
+        track = self._current_track() or {}
+        logger.warning(
+            "Radio stream %s (track %s) — reconnecting in %.0fs (attempt %d)",
+            reason, track.get("id"), delay, self._live_retries,
+        )
+        self._expect_playing = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._event_loop
+        if loop is None or not loop.is_running():
+            return
+        self._live_reconnect_task = loop.create_task(self._live_reconnect(epoch, delay))
+
+    async def _live_reconnect(self, epoch: Optional[int], delay: float) -> None:
+        await asyncio.sleep(delay)
+        if epoch is not None and epoch != self._intent:
+            return  # paused, stopped or something else was chosen meanwhile
+        if not self._expect_playing:
+            return
+        track = self._current_track()
+        if track is not None:
+            self._invalidate_cached_url(track)
+        await self._play_current_track(epoch=epoch)
 
     async def _recover_if_position_frozen(self, state: Any, epoch: Optional[int] = None) -> bool:
         """Restart the current track if its position has stopped advancing."""
@@ -2264,6 +2345,12 @@ class MusicPlayer:
             if self._frozen_track_id is not None and pos_ms > self._frozen_at_ms + 5000:
                 self._frozen_track_id = None
                 self._frozen_restarts = 0
+            if (
+                self._live_retries
+                and self._play_started_at
+                and now - self._play_started_at > self.LIVE_HEALTHY_AFTER_S
+            ):
+                self._live_retries = 0
             return False
 
         frozen_for = now - self._progress_changed_at
@@ -2274,6 +2361,18 @@ class MusicPlayer:
         self._progress_position_ms = -1
         if self.current_index >= len(self.current_playlist):
             self.current_index = 0
+
+        if self._is_live_stream():
+            logger.error(
+                "Radio stream frozen at %.1fs for %.0fs (vlc_state=%s) on track %s",
+                pos_ms / 1000.0, frozen_for, getattr(state, "name", state), self.current_track_id,
+            )
+            try:
+                self.player.stop()
+            except Exception:
+                pass
+            self._schedule_live_reconnect(epoch, "stopped sending")
+            return True
 
         if self._frozen_track_id != self.current_track_id:
             self._frozen_track_id = self.current_track_id
@@ -2380,6 +2479,11 @@ class MusicPlayer:
                     return
             except Exception as exc:
                 logger.warning("on_before_advance callback failed: %s", exc)
+
+        if self._is_live_stream():
+            # A broadcast has no end: the station dropped us. Reconnect, don't advance.
+            self._schedule_live_reconnect(epoch, "dropped the connection")
+            return
 
         if loop == "repeat_one":
             logger.info("Repeat mode: repeat_one - replaying current track")
