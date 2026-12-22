@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+import song_cache
 import track_cues
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,13 @@ def ducked_volume(current: int, duck_percent: int) -> int:
 _SERVER_AUDIO_RE = re.compile(r"/api/v1/audio/(\d+)/stream")
 # Long sets are 100-300MB; this is the wait between two pieces, not the whole download
 SERVER_AUDIO_READ_TIMEOUT_S = 60.0
-SONG_CACHE_MAX_MB = int(os.environ.get("SONG_CACHE_MAX_MB", "3000") or 3000)
+# Server songs downloaded ahead of time: the next few in the playlist, so a
+# song plays from the disk the moment its turn comes (0 turns this off)
+try:
+    SERVER_PREFETCH_AHEAD = max(0, int(os.environ.get("SERVER_PREFETCH_AHEAD", "3") or 3))
+except ValueError:
+    SERVER_PREFETCH_AHEAD = 3
+CACHE_GC_EVERY_S = 6 * 3600
 
 
 class MusicPlayer:
@@ -113,6 +120,10 @@ class MusicPlayer:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         # Songs from our server being downloaded (one download per song)
         self._server_audio_downloads: Dict[str, asyncio.Future] = {}
+        self._server_prefetch_task: Optional[asyncio.Task] = None
+        # Cached songs that play now or soon: never cleaned up
+        self._cache_protected: set = set()
+        self._last_cache_gc = 0.0
         self.instance = None
         self.ad_instance = None
         self.player = None
@@ -2026,6 +2037,7 @@ class MusicPlayer:
         return (self.current_index + 1) % len(self.current_playlist)
 
     def _schedule_prefetch_next(self) -> None:
+        self._schedule_server_prefetch()
         if self._prefetch_task and not self._prefetch_task.done():
             self._prefetch_task.cancel()
         try:
@@ -2533,11 +2545,7 @@ class MusicPlayer:
         )
 
     def _cache_is_complete(self, path: Path) -> bool:
-        marker = Path(str(path) + ".complete")
-        try:
-            return path.is_file() and path.stat().st_size > 0 and marker.is_file()
-        except OSError:
-            return False
+        return song_cache.is_complete(path)
 
     async def _download_to_cache(
         self, cache_key: int, url: str, dst: Path, timeout: float = 15.0
@@ -2545,7 +2553,7 @@ class MusicPlayer:
         # Short timeout: ad downloads run inline with playback decisions, so we'd
         # rather fail fast and fall back to streaming than freeze for a long time.
         part = Path(str(dst) + ".part")
-        marker = Path(str(dst) + ".complete")
+        expected_sha: Optional[str] = None
         try:
             client_timeout = httpx.Timeout(timeout, connect=5.0)
             current = url
@@ -2559,6 +2567,9 @@ class MusicPlayer:
                         else {}
                     )
                     async with client.stream("GET", current, headers=headers) as response:
+                        # Our server names the file's checksum, also when it sends
+                        # the download on to storage elsewhere
+                        expected_sha = response.headers.get("x-content-sha256") or expected_sha
                         if response.status_code in {301, 302, 303, 307, 308}:
                             location = response.headers.get("location")
                             if not location:
@@ -2567,20 +2578,22 @@ class MusicPlayer:
                             continue
                         response.raise_for_status()
                         expected = response.headers.get("content-length")
+                        encoded = (response.headers.get("content-encoding") or "identity").lower()
+                        check = song_cache.DownloadCheck(
+                            int(expected) if expected and expected.isdigit() and encoded == "identity" else None,
+                            expected_sha,
+                        )
                         dst.parent.mkdir(parents=True, exist_ok=True)
-                        written = 0
                         with part.open("wb") as handle:
                             async for chunk in response.aiter_bytes():
                                 handle.write(chunk)
-                                written += len(chunk)
-                        if expected and expected.isdigit() and written != int(expected):
-                            raise httpx.HTTPError(
-                                f"short download ({written} of {expected} bytes)"
-                            )
-                        if written <= 0:
-                            raise httpx.HTTPError("empty download")
+                                check.update(chunk)
+                        problem = check.problem()
+                        if problem:
+                            raise httpx.HTTPError(problem)
+                        song_cache.forget(dst, with_part=False)  # an older copy and its marker
                         os.replace(part, dst)
-                        marker.write_text("ok", encoding="utf-8")
+                        song_cache.write_marker(dst, check.size, check.sha256)
                         return True
                 raise httpx.HTTPError("too many redirects")
         except Exception as exc:
@@ -2595,6 +2608,10 @@ class MusicPlayer:
         abs_url = self._absolutize_url(url)
         cache_path = self.cache_dir / f"ad_{cache_key}{self.CACHE_EXT}"
         if self._cache_is_complete(cache_path):
+            try:
+                os.utime(cache_path)  # in use: the cleanup keeps it
+            except OSError:
+                pass
             return str(cache_path)
         if await self._download_to_cache(cache_key, abs_url, cache_path):
             return str(cache_path)
@@ -2968,28 +2985,89 @@ class MusicPlayer:
             logger.error("Could not download song %s from the server", key)
             return None
         size_mb = path.stat().st_size / (1024 * 1024) if path.exists() else 0
-        logger.info("Song %s cached (%.1f MB)", key, size_mb)
-        await asyncio.to_thread(self._trim_song_cache, path)
+        logger.info("Song %s cached and checked (%.1f MB)", key, size_mb)
+        await self._collect_cache_garbage(path)
         return str(path)
 
-    def _trim_song_cache(self, keep: Path) -> None:
-        """Oldest-used cached songs go when the cache passes its size limit."""
-        limit = SONG_CACHE_MAX_MB * 1024 * 1024
+    def _server_cache_path(self, url: str) -> Optional[Path]:
+        match = _SERVER_AUDIO_RE.search(url)
+        return self.cache_dir / f"track_{match.group(1)}{self.CACHE_EXT}" if match else None
+
+    async def _collect_cache_garbage(self, *keep: Path) -> None:
+        """Keep the song cache within its limits (see song_cache); never the songs in use."""
+        protected = set(self._cache_protected) | set(keep)
         try:
-            files = [p for p in self.cache_dir.glob(f"track_*{self.CACHE_EXT}") if p.is_file()]
-            total = sum(p.stat().st_size for p in files)
-            for old in sorted(files, key=lambda p: p.stat().st_mtime):
-                if total <= limit:
-                    break
-                if old == keep:
-                    continue
-                size = old.stat().st_size
-                old.unlink(missing_ok=True)
-                Path(str(old) + ".complete").unlink(missing_ok=True)
-                total -= size
-                logger.info("Song cache full: removed %s", old.name)
-        except OSError as exc:
+            await asyncio.to_thread(
+                song_cache.collect_garbage, self.cache_dir, (f"track_*{self.CACHE_EXT}", f"ad_*{self.CACHE_EXT}"), protected
+            )
+        except Exception as exc:
             logger.warning("Song cache cleanup failed: %s", exc)
+        self._last_cache_gc = time.monotonic()
+
+    def _upcoming_tracks(self, count: int) -> list:
+        """The songs auto-advance plays after this one, in order (as far as known)."""
+        if not self.current_playlist or count <= 0:
+            return []
+        loop = self._loop_mode()
+        if loop in {"repeat_one", "single"}:
+            return []
+        rest = list(self.current_playlist[self.current_index + 1 :])
+        if loop == "repeat_all" and len(rest) < count:
+            if self._shuffle_enabled():
+                try:
+                    rest += list(self._planned_next_cycle())
+                except Exception:
+                    pass
+            else:
+                rest += list(self.current_playlist[: self.current_index + 1])
+        return rest[:count]
+
+    def _schedule_server_prefetch(self) -> None:
+        if SERVER_PREFETCH_AHEAD <= 0 and time.monotonic() - self._last_cache_gc < CACHE_GC_EVERY_S:
+            return
+        if self._server_prefetch_task and not self._server_prefetch_task.done():
+            self._server_prefetch_task.cancel()  # a running download goes on (shielded)
+        try:
+            self._server_prefetch_task = asyncio.get_running_loop().create_task(self._prefetch_server_songs())
+        except RuntimeError:
+            return
+
+    async def _prefetch_server_songs(self) -> None:
+        """Download the next songs that come from our server, one at a time, now.
+
+        Unlike YouTube links (which expire), a server song can be fetched early,
+        so it plays from the disk the moment its turn comes, even if the line is
+        slow or drops by then.
+        """
+        try:
+            await asyncio.sleep(3.0)  # let the song that just started settle
+            current = self._current_track()
+            wanted = ([current] if current else []) + self._upcoming_tracks(SERVER_PREFETCH_AHEAD)
+            urls = []
+            for track in wanted:
+                if not track or track.get("source") != "local":
+                    continue
+                raw = track.get("source_url")
+                if not raw or str(raw).startswith("blob:"):
+                    continue
+                url = self._absolutize_url(str(raw))
+                if self._is_own_api_url(url) and self._server_cache_path(url) is not None:
+                    urls.append(url)
+            self._cache_protected = {self._server_cache_path(u) for u in urls}
+            for url in urls:  # the playing song first: already cached, or being downloaded
+                path = self._server_cache_path(url)
+                if path is not None and self._cache_is_complete(path):
+                    continue
+                if not self._expect_playing:
+                    break
+                logger.info("Downloading an upcoming song ahead of time (%s)", path.name if path else url)
+                await self._server_audio_file(url)
+            if time.monotonic() - self._last_cache_gc >= CACHE_GC_EVERY_S:
+                await self._collect_cache_garbage()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Downloading upcoming songs failed: %s", exc)
 
     async def _get_media_url(self, track: Dict[str, Any], *, use_cache: bool = True) -> Optional[str]:
         if use_cache:
@@ -3004,8 +3082,10 @@ class MusicPlayer:
         if source == "local":
             file_path = track.get("file_path")
             if file_path:
+                # Only a full path on this player; a bare name is just the name the
+                # song had on the computer it was uploaded from
                 path = Path(file_path)
-                if path.exists():
+                if path.is_absolute() and path.is_file():
                     return str(path.resolve())
             if source_url and not str(source_url).startswith("blob:"):
                 url = self._absolutize_url(str(source_url))
